@@ -591,3 +591,80 @@ def test_ingest_low_quality_verdict_marks_ingested_without_writes(wiki_with_one_
     with connect(db_path) as conn:
         row = conn.execute("SELECT status FROM sources WHERE original_path='ai.md'").fetchone()
     assert row["status"] == "ingested"
+
+
+@pytest.fixture
+def wiki_with_linked_sources(tmp_path: Path) -> Path:
+    """Docs root whose source documents link to each other with source-relative paths."""
+    (tmp_path / "data-architecture").mkdir()
+    (tmp_path / "vocabulary").mkdir()
+    (tmp_path / "data-architecture" / "data-sources.md").write_text(
+        "# Data sources\n\n## Overview\n\n"
+        "Terms follow the [current vocabulary](../vocabulary/README.md) and the "
+        "[vendor data model](vendor-data-model.md).\n"
+    )
+    (tmp_path / "data-architecture" / "vendor-data-model.md").write_text("# Vendor data model\n\n## Body\n\nVendor tables.\n")
+    (tmp_path / "vocabulary" / "README.md").write_text("# Vocabulary\n\n## Body\n\nBusiness terms.\n")
+    init_wiki(tmp_path)
+    existing = {
+        "wiki/concepts/data-architecture-vendor-data-model.md": "data-architecture/vendor-data-model.md",
+        "wiki/entities/minty-business-vocabulary.md": "vocabulary/README.md",
+    }
+    with connect(tmp_path / ".mdwiki" / "state.db") as conn:
+        for page_path, original_path in existing.items():
+            page = tmp_path / page_path
+            page.parent.mkdir(parents=True, exist_ok=True)
+            page.write_text(f"# {page.stem}\n")
+            source_id = conn.execute("SELECT id FROM sources WHERE original_path = ?", (original_path,)).fetchone()["id"]
+            kind = "concept" if "/concepts/" in page_path else "entity"
+            conn.execute("INSERT INTO pages (path, kind, last_touched_at) VALUES (?, ?, 0)", (page_path, kind))
+            conn.execute(
+                "INSERT INTO backrefs (page_path, source_id, section_anchor, quote) VALUES (?, ?, NULL, 'x')",
+                (page_path, source_id),
+            )
+        conn.commit()
+    return tmp_path
+
+
+@pytest.mark.unit
+def test_apply_ingest_plan_rewrites_source_relative_links_to_wiki_pages(wiki_with_linked_sources: Path) -> None:
+    """Links copied verbatim from the source resolve against the wiki page, not the source file."""
+    from mdwiki.lint import lint_wiki
+
+    root = wiki_with_linked_sources
+    with connect(root / ".mdwiki" / "state.db") as conn:
+        source_id = conn.execute(
+            "SELECT id FROM sources WHERE original_path = 'data-architecture/data-sources.md'"
+        ).fetchone()["id"]
+    page_path = "wiki/concepts/data-architecture-data-sources.md"
+    plan = parse_plan_dict(
+        {
+            "verdict": "ingest",
+            "rationale": "Data source overview.",
+            "updates": [],
+            "new_pages": [
+                {
+                    "path": page_path,
+                    "kind": "concept",
+                    "content": (
+                        "# Data sources\n\n"
+                        "Terms follow the [current vocabulary](../vocabulary/README.md) and the "
+                        "[vendor data model](vendor-data-model.md#tables).\n\n"
+                        "See also [retired notes](retired-notes.md) and [the index](../index.md).\n"
+                    ),
+                    "claims": [{"source_section_id": "data-architecture/data-sources.md/Overview", "quote": "Terms follow"}],
+                }
+            ],
+            "cross_refs": [],
+        }
+    )
+
+    apply_ingest_plan(root, source_id=source_id, original_path="data-architecture/data-sources.md", plan=plan, embedder=None)
+
+    written = (root / page_path).read_text()
+    assert "[current vocabulary](../entities/minty-business-vocabulary.md)" in written
+    assert "[vendor data model](data-architecture-vendor-data-model.md)" in written
+    assert "See also retired notes and [the index](../index.md)." in written
+    findings = lint_wiki(root).findings
+    assert [f for f in findings if f.kind == "broken-ref"] == []
+    assert [f.page_path for f in findings if f.kind == "orphan"] == [page_path]

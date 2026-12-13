@@ -443,3 +443,42 @@ def test_fence_stripping_requires_matching_delimiter_and_length(wiki: Path, fenc
     )["wiki/concepts/source.md"]
 
     assert "- [Target](target.md)" in body
+
+
+@pytest.mark.unit
+def test_repair_unresolved_page_links_leaves_valid_links_and_code_examples_alone() -> None:
+    from mdwiki.cross_refs import repair_unresolved_page_links
+
+    content = "[ok](sibling.md) and [gone](gone.md).\n\n`[gone](gone.md)` stays as an example.\n"
+
+    repaired = repair_unresolved_page_links(
+        content,
+        from_page="wiki/concepts/page.md",
+        source_path="docs/page.md",
+        page_exists=lambda path: path == "wiki/concepts/sibling.md",
+        page_for_source=lambda _path: None,
+    )
+
+    assert repaired == content
+
+
+@pytest.mark.unit
+def test_repair_unresolved_page_links_ignores_targets_outside_the_source_root() -> None:
+    from mdwiki.cross_refs import repair_unresolved_page_links
+
+    seen: list[str] = []
+
+    def page_for_source(path: str) -> str | None:
+        seen.append(path)
+        return "wiki/concepts/other.md"
+
+    repaired = repair_unresolved_page_links(
+        "See [outside](../outside.md).\n",
+        from_page="wiki/concepts/page.md",
+        source_path="page.md",
+        page_exists=lambda _path: False,
+        page_for_source=page_for_source,
+    )
+
+    assert repaired == "See outside.\n"
+    assert seen == []

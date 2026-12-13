@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import posixpath
-from collections import defaultdict
+from collections import Counter, defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-from mdwiki.markdown import markdown_inline_links, parse_commonmark
+from mdwiki.markdown import markdown_inline_links, markdown_links, parse_commonmark
 from mdwiki.plan import CrossRef, Plan
+from mdwiki.semantic_pages import is_semantic_page_path
 
 _BLOCK_START = "<!-- mdwiki:cross-refs -->"
 _BLOCK_END = "<!-- /mdwiki:cross-refs -->"
@@ -168,3 +170,45 @@ def resolve_page_link_target(*, from_page: str, raw_target: str) -> str | None:
         return None
     decoded = unquote(path_part)
     return posixpath.normpath(posixpath.join(posixpath.dirname(from_page), decoded))
+
+
+def repair_unresolved_page_links(
+    content: str,
+    *,
+    from_page: str,
+    source_path: str,
+    page_exists: Callable[[str], bool],
+    page_for_source: Callable[[str], str | None],
+) -> str:
+    """Repair links that would be ``broken-ref`` lint findings once ``content`` is written.
+
+    Generated pages often keep a source document's relative links verbatim, so
+    they resolve against the source file instead of ``from_page``. Each local
+    semantic-page link that does not resolve is re-read relative to
+    ``source_path``; when ``page_for_source`` maps that linked source to a wiki
+    page the link is repointed there (the source fragment is dropped), otherwise
+    the link markup is removed and its label kept as prose. A source form that
+    also occurs outside parsed links (for example in a code span) is left alone.
+    """
+    links = [link for link in markdown_links(content) if link.source_markup and link.source_text is not None]
+    occurrences = Counter(link.source_markup for link in links)
+    replacements: dict[str, str] = {}
+    for link in links:
+        needle = link.source_markup
+        assert needle is not None and link.source_text is not None
+        if needle in replacements:
+            continue
+        resolved = resolve_page_link_target(from_page=from_page, raw_target=link.target)
+        if resolved is None or not is_semantic_page_path(resolved) or page_exists(resolved):
+            continue
+        replacement = link.source_text
+        linked_source = resolve_page_link_target(from_page=source_path, raw_target=link.target)
+        if linked_source is not None and linked_source != ".." and not linked_source.startswith("../"):
+            mapped = page_for_source(linked_source)
+            if mapped is not None and mapped != from_page:
+                replacement = f"[{link.source_text}]({encode_page_link_target(from_page=from_page, to_page=mapped)})"
+        replacements[needle] = replacement
+    for needle, replacement in replacements.items():
+        if content.count(needle) == occurrences[needle]:
+            content = content.replace(needle, replacement)
+    return content

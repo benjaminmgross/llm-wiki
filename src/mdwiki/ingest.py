@@ -17,7 +17,7 @@ from typing import Any, Literal
 from mdwiki.capture import CaptureError, capture_kind_for_source
 from mdwiki.capture_candidates import active_rule_context, append_pinned_candidates
 from mdwiki.chunker import MarkdownChunker
-from mdwiki.cross_refs import CrossRefMaterializationError, materialize_cross_refs
+from mdwiki.cross_refs import CrossRefMaterializationError, materialize_cross_refs, repair_unresolved_page_links
 from mdwiki.discover import WIKI_DIR_NAME
 from mdwiki.embedder import Embedder, get_default_embedder
 from mdwiki.embeddings import deserialize, find_top_k, serialize
@@ -256,6 +256,7 @@ def apply_ingest_plan(
             page_bodies = materialize_cross_refs(wiki_root=wiki_root, plan=plan)
         except CrossRefMaterializationError as exc:
             raise IngestError(str(exc)) from exc
+        page_bodies = _repair_page_links(wiki_root=wiki_root, tx=tx, page_bodies=page_bodies, original_path=original_path)
         page_embeddings: dict[str, bytes] = {}
         new_page_kinds = {new_page.path: new_page.kind for new_page in plan.new_pages}
         explicit_write_targets = {*new_page_kinds, *(update.page for update in plan.updates)}
@@ -482,6 +483,38 @@ def _chunk_or_whole(raw_path: Path, *, source_path: str, chunker: MarkdownChunke
             "content": content,
         }
     ]
+
+
+def _repair_page_links(
+    *, wiki_root: Path, tx: IngestTransaction, page_bodies: dict[str, str], original_path: str
+) -> dict[str, str]:
+    """Keep generated pages free of links to wiki paths that will not exist.
+
+    A link copied from the source is mapped to the wiki page that cites the
+    linked source most (by backref count), else reduced to its label.
+    """
+
+    def page_exists(path: str) -> bool:
+        return path in page_bodies or (wiki_root / path).is_file()
+
+    def page_for_source(linked_original_path: str) -> str | None:
+        rows = tx.connection.execute(
+            "SELECT b.page_path, COUNT(*) AS n FROM backrefs b JOIN sources s ON s.id = b.source_id "
+            "WHERE s.original_path = ? GROUP BY b.page_path ORDER BY n DESC, b.page_path",
+            (linked_original_path,),
+        ).fetchall()
+        return next((row["page_path"] for row in rows if page_exists(row["page_path"])), None)
+
+    return {
+        page_path: repair_unresolved_page_links(
+            content,
+            from_page=page_path,
+            source_path=original_path,
+            page_exists=page_exists,
+            page_for_source=page_for_source,
+        )
+        for page_path, content in page_bodies.items()
+    }
 
 
 def _recent_log_entries(wiki_root: Path, *, limit: int) -> list[str]:
