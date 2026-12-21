@@ -467,38 +467,35 @@ def test_apply_ingest_plan_materializes_relative_cross_ref_and_undo_restores_sou
 
 
 @pytest.mark.unit
-def test_apply_ingest_plan_rejects_missing_cross_ref_endpoint_atomically(wiki_with_one_source: Path) -> None:
+def test_apply_ingest_plan_drops_cross_ref_to_missing_unplanned_endpoint(wiki_with_one_source: Path) -> None:
+    """A model-planned edge to a page that neither exists nor is written is dropped, not fatal."""
     source_page = wiki_with_one_source / "wiki" / "concepts" / "source.md"
+    target_page = wiki_with_one_source / "wiki" / "concepts" / "target.md"
     source_page.parent.mkdir(parents=True)
     source_page.write_text("# Source\n\nExisting body.\n")
+    target_page.write_text("# Target\n\n[Source](source.md)\n")
     with connect(wiki_with_one_source / ".mdwiki" / "state.db") as conn:
         source_id = conn.execute("SELECT id FROM sources LIMIT 1").fetchone()["id"]
     plan = parse_plan_dict(
         {
             "verdict": "ingest",
-            "rationale": "Bad missing target.",
+            "rationale": "One good edge and one hallucinated endpoint.",
             "updates": [],
             "new_pages": [],
             "cross_refs": [
-                {
-                    "from_page": "wiki/concepts/source.md",
-                    "to_page": "wiki/concepts/missing.md",
-                    "anchor_text": "Missing",
-                }
+                {"from_page": "wiki/concepts/source.md", "to_page": "wiki/concepts/missing.md", "anchor_text": "Missing"},
+                {"from_page": "wiki/concepts/source.md", "to_page": "wiki/concepts/target.md", "anchor_text": "Target"},
             ],
         }
     )
 
-    with pytest.raises(IngestError, match="does not exist"):
-        apply_ingest_plan(
-            wiki_with_one_source,
-            source_id=source_id,
-            original_path="ai.md",
-            plan=plan,
-            embedder=None,
-        )
+    result = apply_ingest_plan(wiki_with_one_source, source_id=source_id, original_path="ai.md", plan=plan, embedder=None)
 
-    assert source_page.read_text() == "# Source\n\nExisting body.\n"
+    written = source_page.read_text()
+    assert "[Target](target.md)" in written
+    assert "missing.md" not in written
+    assert "dropped cross-ref wiki/concepts/source.md -> wiki/concepts/missing.md" in result.message
+    assert "1 cross-ref(s)" in result.message
 
 
 @pytest.mark.unit
@@ -667,4 +664,93 @@ def test_apply_ingest_plan_rewrites_source_relative_links_to_wiki_pages(wiki_wit
     assert "See also retired notes and [the index](../index.md)." in written
     findings = lint_wiki(root).findings
     assert [f for f in findings if f.kind == "broken-ref"] == []
-    assert [f.page_path for f in findings if f.kind == "orphan"] == [page_path]
+    assert [f.page_path for f in findings if f.kind == "orphan"] == []
+    vocabulary = (root / "wiki/entities/minty-business-vocabulary.md").read_text()
+    assert "[Data sources](../concepts/data-architecture-data-sources.md)" in vocabulary
+
+
+def _add_existing_page(root: Path, path: str, content: str) -> None:
+    page = root / path
+    page.parent.mkdir(parents=True, exist_ok=True)
+    page.write_text(content)
+    with connect(root / ".mdwiki" / "state.db") as conn:
+        conn.execute("INSERT INTO pages (path, kind, last_touched_at) VALUES (?, 'concept', 0)", (path,))
+        conn.commit()
+
+
+def _lint_kinds(root: Path, kind: str) -> list[str]:
+    from mdwiki.lint import lint_wiki
+
+    return [f.page_path for f in lint_wiki(root).findings if f.kind == kind]
+
+
+@pytest.mark.unit
+def test_ingest_drops_hallucinated_cross_ref_and_links_new_page_from_its_related_page(wiki_with_one_source: Path) -> None:
+    """Regression: a cross-ref to an unplanned page must not fail the source, and the new page must not be orphaned."""
+    root = wiki_with_one_source
+    _add_existing_page(root, "wiki/concepts/transformers.md", "# Transformers\n\nArchitecture overview.\n")
+    plan = _good_plan_dict()
+    plan["cross_refs"] = [
+        {"from_page": "wiki/concepts/attention-sinks.md", "to_page": "wiki/concepts/ui-design-standards.md", "anchor_text": "UI standards"},
+        {"from_page": "wiki/concepts/attention-sinks.md", "to_page": "wiki/concepts/transformers.md", "anchor_text": "Transformers"},
+    ]
+    provider = SequencedProvider([_tool_result(plan)])
+
+    result = ingest_source(root, "ai.md", yes=True, embedder=StubEmbedder(), provider=provider)
+
+    assert result.applied is True
+    assert len(provider.messages) == 1
+    assert "ui-design-standards.md" not in (root / "wiki/concepts/attention-sinks.md").read_text()
+    assert "[Attention Sinks](attention-sinks.md)" in (root / "wiki/concepts/transformers.md").read_text()
+    assert _lint_kinds(root, "broken-ref") == []
+    assert _lint_kinds(root, "orphan") == []
+
+
+@pytest.mark.unit
+def test_apply_ingest_plan_links_new_page_from_updated_page_when_no_cross_ref_names_it(wiki_with_one_source: Path) -> None:
+    root = wiki_with_one_source
+    _add_existing_page(root, "wiki/concepts/transformers.md", "# Transformers\n\nArchitecture overview.\n")
+    with connect(root / ".mdwiki" / "state.db") as conn:
+        source_id = conn.execute("SELECT id FROM sources LIMIT 1").fetchone()["id"]
+    payload = _good_plan_dict()
+    payload["updates"] = [
+        {
+            "page": "wiki/concepts/transformers.md",
+            "content": "# Transformers\n\nArchitecture overview.\n\nPosition 1024 is a cutoff.\n",
+            "claims": [{"source_section_id": "ai.md/Method", "quote": "We drop tokens after position 1024."}],
+        }
+    ]
+
+    apply_ingest_plan(root, source_id=source_id, original_path="ai.md", plan=parse_plan_dict(payload), embedder=None)
+
+    assert "[Attention Sinks](attention-sinks.md)" in (root / "wiki/concepts/transformers.md").read_text()
+    assert "wiki/concepts/attention-sinks.md" not in _lint_kinds(root, "orphan")
+
+
+@pytest.mark.unit
+def test_apply_ingest_plan_reports_new_page_with_no_page_to_link_from(wiki_with_one_source: Path) -> None:
+    """An unrelated new page in a populated wiki is applied, and the residual orphan is reported, not hidden."""
+    root = wiki_with_one_source
+    _add_existing_page(root, "wiki/concepts/transformers.md", "# Transformers\n\nArchitecture overview.\n")
+    with connect(root / ".mdwiki" / "state.db") as conn:
+        source_id = conn.execute("SELECT id FROM sources LIMIT 1").fetchone()["id"]
+
+    result = apply_ingest_plan(root, source_id=source_id, original_path="ai.md", plan=parse_plan_dict(_good_plan_dict()), embedder=None)
+
+    assert result.applied is True
+    assert "warning: new page wiki/concepts/attention-sinks.md has no page to link from" in result.message
+    assert (root / "wiki/concepts/transformers.md").read_text() == "# Transformers\n\nArchitecture overview.\n"
+
+
+@pytest.mark.unit
+def test_ingest_retries_when_ingest_verdict_cites_no_source_claims(wiki_with_one_source: Path) -> None:
+    """An ``ingest`` verdict that yields no backrefs would be a coverage gap; retry instead of marking it ingested."""
+    empty_ingest = {"verdict": "ingest", "rationale": "Nothing to write.", "updates": [], "new_pages": [], "cross_refs": []}
+    provider = SequencedProvider([_tool_result(empty_ingest), _tool_result(_good_plan_dict())])
+
+    result = ingest_source(wiki_with_one_source, "ai.md", yes=True, embedder=StubEmbedder(), provider=provider)
+
+    assert result.applied is True
+    assert len(provider.messages) == 2
+    assert "cites no source claims" in provider.messages[1][2].content
+    assert _lint_kinds(wiki_with_one_source, "coverage-gap") == []

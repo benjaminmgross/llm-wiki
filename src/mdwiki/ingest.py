@@ -17,7 +17,15 @@ from typing import Any, Literal
 from mdwiki.capture import CaptureError, capture_kind_for_source
 from mdwiki.capture_candidates import active_rule_context, append_pinned_candidates
 from mdwiki.chunker import MarkdownChunker
-from mdwiki.cross_refs import CrossRefMaterializationError, materialize_cross_refs, repair_unresolved_page_links
+from mdwiki.cross_refs import (
+    CrossRefMaterializationError,
+    drop_unresolvable_cross_refs,
+    has_inbound_link,
+    link_new_pages,
+    materialize_cross_refs,
+    needs_inbound_link,
+    repair_unresolved_page_links,
+)
 from mdwiki.discover import WIKI_DIR_NAME
 from mdwiki.embedder import Embedder, get_default_embedder
 from mdwiki.embeddings import deserialize, find_top_k, serialize
@@ -176,6 +184,7 @@ def ingest_source(
             if not verification.valid:
                 details = "\n  ".join(err.message for err in verification.errors)
                 raise IngestError(f"Quote verification failed:\n  {details}")
+            _validate_plan_coverage(plan=candidate_plan)
         except PlanValidationError as exc:
             last_plan_error = IngestError(f"LLM returned an unparseable plan: {exc}")
         except IngestError as exc:
@@ -245,6 +254,11 @@ def apply_ingest_plan(
             plan=plan,
         )
 
+    plan, dropped_refs = drop_unresolvable_cross_refs(wiki_root=wiki_root, plan=plan)
+    notes = [
+        f"warning: dropped cross-ref {ref.from_page} -> {ref.to_page}: endpoint does not exist and is not written by this plan"
+        for ref in dropped_refs
+    ]
     summary = (
         f"ingest {original_path} → {len(plan.updates)} update(s), {len(plan.new_pages)} new page(s), {len(plan.cross_refs)} cross-ref(s)"
     )
@@ -257,6 +271,12 @@ def apply_ingest_plan(
         except CrossRefMaterializationError as exc:
             raise IngestError(str(exc)) from exc
         page_bodies = _repair_page_links(wiki_root=wiki_root, tx=tx, page_bodies=page_bodies, original_path=original_path)
+        page_bodies = link_new_pages(wiki_root=wiki_root, plan=plan, page_bodies=page_bodies)
+        notes.extend(
+            f"warning: new page {new_page.path} has no page to link from; lint will report it as an orphan"
+            for new_page in plan.new_pages
+            if needs_inbound_link(new_page.path) and not has_inbound_link(page=new_page.path, plan=plan, page_bodies=page_bodies)
+        )
         page_embeddings: dict[str, bytes] = {}
         new_page_kinds = {new_page.path: new_page.kind for new_page in plan.new_pages}
         explicit_write_targets = {*new_page_kinds, *(update.page for update in plan.updates)}
@@ -288,7 +308,8 @@ def apply_ingest_plan(
                 )
         tx.write_file(wiki_root / "wiki" / "index.md", build_index(wiki_root))
 
-    return IngestResult(source_id=source_id, applied=True, message=summary + ("\n" + "\n".join(warnings) if warnings else ""), plan=plan)
+    notes.extend(warnings)
+    return IngestResult(source_id=source_id, applied=True, message=summary + ("\n" + "\n".join(notes) if notes else ""), plan=plan)
 
 
 def _embed_page(embedder: Embedder, *, path: str, content: str) -> bytes:
@@ -517,6 +538,24 @@ def _repair_page_links(
     }
 
 
+_COVERAGE_ERROR_PREFIX = "Plan coverage failed:"
+
+
+def _validate_plan_coverage(*, plan: Plan) -> None:
+    """Reject an ``ingest`` verdict that would leave a ``coverage-gap`` lint finding.
+
+    The source is marked ingested on apply; if no claim cites it, it would be
+    ingested with zero backrefs. A recoverable error lets the model cite the
+    source or choose a non-ingest verdict, and exhausting retries marks the
+    source failed so the next run retries it.
+    """
+    if plan.verdict == "ingest" and next(plan.all_claims(), None) is None:
+        raise IngestError(
+            f"{_COVERAGE_ERROR_PREFIX} verdict 'ingest' cites no source claims, so the source would be ingested with 0 backrefs. "
+            "Cite the source from at least one update or new page, or return a non-ingest verdict."
+        )
+
+
 def _recent_log_entries(wiki_root: Path, *, limit: int) -> list[str]:
     log_path = wiki_root / "wiki" / "log.md"
     if not log_path.is_file():
@@ -596,7 +635,11 @@ def _reject_existing_new_page_paths(*, wiki_root: Path, plan: Plan) -> None:
 
 def _is_recoverable_validation_error(exc: IngestError) -> bool:
     message = str(exc)
-    return ("LLM proposed new page" in message and "already exists" in message) or message.startswith("Quote verification failed:")
+    return (
+        ("LLM proposed new page" in message and "already exists" in message)
+        or message.startswith("Quote verification failed:")
+        or message.startswith(_COVERAGE_ERROR_PREFIX)
+    )
 
 
 def _response_summary_for_retry(response: Any) -> str:

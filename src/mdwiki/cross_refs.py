@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import posixpath
 from collections import Counter, defaultdict
 from collections.abc import Callable
@@ -9,7 +10,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 from mdwiki.markdown import markdown_inline_links, markdown_links, parse_commonmark
-from mdwiki.plan import CrossRef, Plan
+from mdwiki.plan import CrossRef, NewPage, Plan
 from mdwiki.semantic_pages import is_semantic_page_path
 
 _BLOCK_START = "<!-- mdwiki:cross-refs -->"
@@ -50,6 +51,116 @@ def materialize_cross_refs(*, wiki_root: Path, plan: Plan) -> dict[str, str]:
             existing_content=existing_body,
         )
     return page_bodies
+
+
+def drop_unresolvable_cross_refs(*, wiki_root: Path, plan: Plan) -> tuple[Plan, tuple[CrossRef, ...]]:
+    """Split off planned cross-references whose endpoints will not exist after the plan's writes.
+
+    The model sometimes names a page it neither proposes nor can see. Such an
+    edge cannot be materialized without a ``broken-ref``, so it is returned
+    separately for the caller to report instead of failing the whole source.
+    """
+    written = {new_page.path for new_page in plan.new_pages} | {update.page for update in plan.updates}
+
+    def exists(path: str) -> bool:
+        return path in written or (wiki_root / path).is_file()
+
+    dropped = tuple(ref for ref in plan.cross_refs if not (exists(ref.from_page) and exists(ref.to_page)))
+    if not dropped:
+        return plan, ()
+    kept = tuple(ref for ref in plan.cross_refs if ref not in dropped)
+    return dataclasses.replace(plan, cross_refs=kept), dropped
+
+
+def needs_inbound_link(path: str) -> bool:
+    """Return whether lint's ``orphan`` rule applies to ``path`` (syntheses are exempt)."""
+    return is_semantic_page_path(path) and not path.startswith("wiki/syntheses/")
+
+
+def inbound_link_candidates(
+    *, new_page: NewPage, plan: Plan, content: str, page_exists: Callable[[str], bool]
+) -> list[str]:
+    """Rank pages that could carry the link which keeps ``new_page`` from being an orphan.
+
+    Preference order: pages the new page cross-references (the reverse edge),
+    pages the plan updates, pages the new page's content links to, then the
+    plan's other new pages.
+    """
+    ranked: list[str] = []
+
+    def add(path: str | None) -> None:
+        if path is None or path == new_page.path or path in ranked:
+            return
+        if is_semantic_page_path(path) and page_exists(path):
+            ranked.append(path)
+
+    for ref in plan.cross_refs:
+        if ref.from_page == new_page.path:
+            add(ref.to_page)
+    for update in plan.updates:
+        add(update.page)
+    for _, raw_target in markdown_inline_links(content):
+        add(resolve_page_link_target(from_page=new_page.path, raw_target=raw_target))
+    for other in plan.new_pages:
+        add(other.path)
+    return ranked
+
+
+def has_inbound_link(*, page: str, plan: Plan, page_bodies: dict[str, str]) -> bool:
+    """Return whether another planned body or planned cross-reference links to ``page``."""
+    if any(ref.to_page == page and ref.from_page != page for ref in plan.cross_refs):
+        return True
+    return any(page in _linked_pages(body, from_page=other) for other, body in page_bodies.items() if other != page)
+
+
+def link_new_pages(*, wiki_root: Path, plan: Plan, page_bodies: dict[str, str]) -> dict[str, str]:
+    """Give every planned new page an inbound link so lint never reports it as an orphan.
+
+    ``page_bodies`` are the final bodies after cross-reference materialization
+    and link repair. A new page nobody links to receives a managed ``Related``
+    edge from its best-ranked candidate (see ``inbound_link_candidates``),
+    which may be an existing page outside the plan. A new page with no
+    candidate is left as is; callers decide whether that is an error.
+    """
+    bodies = dict(page_bodies)
+
+    def page_exists(path: str) -> bool:
+        return path in bodies or (wiki_root / path).is_file()
+
+    for new_page in plan.new_pages:
+        if not needs_inbound_link(new_page.path) or has_inbound_link(page=new_page.path, plan=plan, page_bodies=bodies):
+            continue
+        candidates = inbound_link_candidates(
+            new_page=new_page, plan=plan, content=bodies.get(new_page.path, new_page.content), page_exists=page_exists
+        )
+        if not candidates:
+            continue
+        from_page = candidates[0]
+        disk_path = wiki_root / from_page
+        existing = disk_path.read_text() if disk_path.is_file() else None
+        current = bodies.get(from_page, existing)
+        assert current is not None  # guaranteed by page_exists
+        bodies[from_page] = _materialize_page(
+            current,
+            from_page=from_page,
+            refs=[CrossRef(from_page=from_page, to_page=new_page.path, anchor_text=page_title(new_page.path, new_page.content))],
+            existing_content=existing,
+        )
+    return bodies
+
+
+def page_title(path: str, content: str) -> str:
+    """Return plain single-line anchor text for a page: its first H1, else its filename."""
+    tokens = parse_commonmark(content)
+    for opening, inline in zip(tokens, tokens[1:], strict=False):
+        if opening.type == "heading_open" and opening.tag == "h1" and (title := _plain_anchor(inline.content)):
+            return title
+    return _plain_anchor(posixpath.splitext(posixpath.basename(path))[0].replace("-", " ").replace("_", " ")) or path
+
+
+def _plain_anchor(text: str) -> str:
+    cleaned = "".join(" " if ch < " " else ch for ch in text).replace("[", "").replace("]", "")
+    return " ".join(cleaned.split())
 
 
 def _materialize_page(content: str, *, from_page: str, refs: list[CrossRef], existing_content: str | None = None) -> str:
