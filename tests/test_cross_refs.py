@@ -482,3 +482,27 @@ def test_repair_unresolved_page_links_ignores_targets_outside_the_source_root() 
 
     assert repaired == "See outside.\n"
     assert seen == []
+
+
+@pytest.mark.unit
+def test_drop_unresolvable_cross_refs_keeps_existing_and_planned_endpoints(wiki: Path) -> None:
+    from mdwiki.cross_refs import drop_unresolvable_cross_refs
+    from mdwiki.plan import NewPage
+
+    kept_existing = CrossRef("wiki/concepts/source.md", "wiki/concepts/target.md", "Target")
+    kept_planned = CrossRef("wiki/concepts/source.md", "wiki/concepts/new.md", "New")
+    missing_to = CrossRef("wiki/concepts/new.md", "wiki/concepts/ui-design-standards.md", "UI")
+    missing_from = CrossRef("wiki/concepts/ghost.md", "wiki/concepts/target.md", "Ghost")
+    plan = Plan(
+        verdict="ingest",
+        rationale="test",
+        updates=(),
+        new_pages=(NewPage(path="wiki/concepts/new.md", kind="concept", content="# New\n", claims=()),),
+        cross_refs=(kept_existing, missing_to, kept_planned, missing_from),
+    )
+
+    pruned, dropped = drop_unresolvable_cross_refs(wiki_root=wiki, plan=plan)
+
+    assert pruned.cross_refs == (kept_existing, kept_planned)
+    assert dropped == (missing_to, missing_from)
+    assert pruned.new_pages == plan.new_pages
